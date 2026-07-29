@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         侧键图片下载器
 // @namespace    http://tampermonkey.net/
-// @version      2.0
+// @version      2.1
 // @description  前进键：直接下载当前图片；后退键：标记相似图，再次按则批量下载（可切换打包/逐个）
 // @author       Bili345679
 // @match        *://*/*
@@ -14,13 +14,11 @@
 
 (function() {
     'use strict';
-    // 2.0
-    //  批量下载功能
-    // 1.5
-    //  下载请求头添加 特殊域名与path特殊处理
-    //  拦截前进键
-    // 1.4
-    //  下载请求头添加 Referer
+    // 2.1
+    //  边框改为内阴影（box-shadow），不影响布局
+    //  下载状态永久保留（除非被新操作覆盖）
+    //  下载成功图片透明度改为30%
+    //  优化金色标记清除逻辑
 
     // ========== 配置区 ==========
     const FORWARD_BUTTON = 4;   // 前进键
@@ -32,6 +30,22 @@
     // 标记相似图片的全局状态
     let markedImgList = [];      // 当前被黄色边框标记的 img 元素数组
     let currentGenericSelector = '';  // 当前使用的通用选择器
+
+    // ========== 辅助：设置内阴影边框（box-shadow inset） ==========
+    function setShadowBorder(img, color) {
+        console.log(img)
+        if (!img) return;
+        console.log("???")
+        // img.style.setProperty('box-shadow', `inset 0 0 0 2px ${color}`, 'important');
+        // 备选：如果 box-shadow 仍无效，可改用 outline（取消注释下面一行，并注释上面一行）
+        img.style.setProperty('outline', `5px solid ${color}`, 'important');
+        img.style.setProperty('outline-offset', '-5px', 'important');
+    }
+
+    // 清除图片的阴影边框（不区分颜色）
+    function clearShadowBorder(img) {
+        if (img) img.style.boxShadow = '';
+    }
 
     // ========== 通用路径生成（不加id、无索引） ==========
     function getGenericPath(element) {
@@ -45,8 +59,6 @@
             path.unshift(tag);
             current = current.parentNode;
         }
-        // 最后补上 img 标签本身（因为上面的循环不包括 img 自身？注意循环里包括了 img 自身）
-        // 上面的循环已经把 img 自身也拿进来了，所以 path 的最后一位是 img.class...
         return path.join(' ');
     }
 
@@ -62,23 +74,25 @@
         }
     }
 
-    // 清除所有黄色边框
+    // 清除所有金色标记（只清除仍带有 goldMark 的图片）
     function clearYellowBorder() {
         markedImgList.forEach(img => {
-            if (img.style.border === '2px solid gold') {
-                img.style.border = '';
+            if (img.dataset && img.dataset.goldMark === 'true') {
+                clearShadowBorder(img);
+                delete img.dataset.goldMark;
             }
         });
         markedImgList = [];
         currentGenericSelector = '';
     }
 
-    // 标记相似图片（黄色边框）
+    // 标记相似图片（金色内阴影 + 自定义属性）
     function markSimilarImages(img) {
         clearYellowBorder();  // 每次重新标记前清除旧标记
         const similarImgs = getSimilarImages(img);
         similarImgs.forEach(img => {
-            img.style.border = '2px solid gold';
+            img.dataset.goldMark = 'true';
+            setShadowBorder(img, 'gold');
         });
         markedImgList = similarImgs;
         const msg = `已标记 ${markedImgList.length} 张相似图片，再次按后退键即可批量下载`;
@@ -86,17 +100,10 @@
         console.log(msg);
     }
 
-    // ========== 边框状态设置（不覆盖金色标记，用于下载过程） ==========
-    function setBorder(img, color) {
-        // 如果图片已经被金色边框标记且正在批量下载，金色会被覆盖——没关系，下载后还会恢复或清除
-        img.style.border = `2px solid ${color}`;
-    }
-
     // ========== 自定义图片获取规则（同前） ==========
     const SPECIAL_RULES = {
         "jandan.net": {
             "/pic": function(img, defaultSrc) {
-                // 示例：如果图片父级 class="img-container"，则取父级下第一个 div 内 a 标签的 href
                 const parent = img.parentElement;
                 if (parent && parent.classList.contains('img-container')) {
                     const firstDiv = parent.querySelector('div');
@@ -107,7 +114,6 @@
                         }
                     }
                 }
-                // 否则返回 null，表示使用默认图片地址
                 return null;
             }
         },
@@ -136,9 +142,13 @@
         return defaultSrc;
     }
 
-    // ========== UI 文字提示（保留） ==========
+    // ========== UI 浮动文字（永久保留，直到被新文字覆盖） ==========
     function showImageIndicator(img, text) {
-        if (activeIndicator && activeIndicator.parentNode) activeIndicator.parentNode.removeChild(activeIndicator);
+        // 移除旧的指示器
+        if (activeIndicator && activeIndicator.parentNode) {
+            activeIndicator.parentNode.removeChild(activeIndicator);
+            activeIndicator = null;
+        }
         const rect = img.getBoundingClientRect();
         const scrollTop = window.pageYOffset || document.documentElement.scrollTop;
         const scrollLeft = window.pageXOffset || document.documentElement.scrollLeft;
@@ -162,13 +172,18 @@
         activeIndicator = div;
         return div;
     }
-    function updateIndicatorText(text) { if (activeIndicator) activeIndicator.textContent = text; }
-    function removeIndicator() { if (activeIndicator && activeIndicator.parentNode) { activeIndicator.parentNode.removeChild(activeIndicator); activeIndicator = null; } }
 
-    // ========== 单张下载核心（带边框 + 文字提示） ==========
+    // ========== 单张下载核心（内阴影边框 + 永久文字） ==========
     function downloadSingleImage(img, url) {
         return new Promise((resolve, reject) => {
-            setBorder(img, '#00aaff');  // 浅蓝框
+            // 重置图片透明度（覆盖旧状态）
+            img.style.opacity = '1';
+            // 移除可能存在的金色标记（避免清除时冲突）
+            if (img.dataset && img.dataset.goldMark === 'true') {
+                delete img.dataset.goldMark;
+            }
+            // 下载中：蓝色内阴影 + 文字
+            setShadowBorder(img, '#00aaff');
             showImageIndicator(img, '⏳ 下载中...');
 
             let fullUrl;
@@ -177,7 +192,7 @@
             if (!filename) filename = 'image';
             if (!filename.match(/\.(jpg|jpeg|png|gif|webp|bmp)$/i)) filename += '.jpg';
 
-            const referer = window.location.href;  // 可自定义
+            const referer = window.location.href;
             GM_xmlhttpRequest({
                 method: 'GET',
                 url: fullUrl,
@@ -192,26 +207,17 @@
                             name: filename,
                             saveAs: false,
                             onload: () => {
-                                updateIndicatorText('✅ 完成');
-                                setBorder(img, '#2ecc71');  // 绿框
-                                // 2秒后恢复边框（如果之前有金色标记，后面再统一处理）
-                                setTimeout(() => {
-                                    if (markedImgList.includes(img) && img.style.border === '2px solid #2ecc71') {
-                                        // 若属于批量标记组，恢复金色标记，但这里简单清除边框并重新标记太麻烦，不清除也没事
-                                        // 为了体验，改成金色（但可能被批量下载覆盖，忽略）
-                                    } else if (!markedImgList.includes(img)) {
-                                        img.style.border = '';
-                                    }
-                                    removeIndicator();
-                                }, 2000);
+                                // 成功：绿色内阴影 + 完成文字 + 透明度30%
+                                setShadowBorder(img, '#2ecc71');
+                                showImageIndicator(img, '✅ 完成');
+                                img.style.opacity = '0.3';
                                 resolve(blob);
                                 URL.revokeObjectURL(blobUrl);
                             },
                             onerror: (err) => {
                                 console.error('保存失败', err);
-                                updateIndicatorText('❌ 保存失败');
-                                setBorder(img, '#e74c3c');
-                                setTimeout(() => { img.style.border = ''; removeIndicator(); }, 2000);
+                                setShadowBorder(img, '#e74c3c');
+                                showImageIndicator(img, '❌ 保存失败');
                                 reject(err);
                                 URL.revokeObjectURL(blobUrl);
                             }
@@ -221,15 +227,13 @@
                     }
                 },
                 onerror: (err) => {
-                    updateIndicatorText('❌ 网络错误');
-                    setBorder(img, '#e74c3c');
-                    setTimeout(() => { img.style.border = ''; removeIndicator(); }, 2000);
+                    setShadowBorder(img, '#e74c3c');
+                    showImageIndicator(img, '❌ 网络错误');
                     reject(err);
                 },
                 ontimeout: () => {
-                    updateIndicatorText('⏰ 超时');
-                    setBorder(img, '#e74c3c');
-                    setTimeout(() => { img.style.border = ''; removeIndicator(); }, 2000);
+                    setShadowBorder(img, '#e74c3c');
+                    showImageIndicator(img, '⏰ 超时');
                     reject(new Error('Timeout'));
                 },
                 timeout: 15000
@@ -244,7 +248,8 @@
             const finalUrl = getFinalImageUrl(img, img.src);
             if (!finalUrl) {
                 console.warn('跳过无地址图片', img);
-                setBorder(img, '#e74c3c');
+                setShadowBorder(img, '#e74c3c');
+                showImageIndicator(img, '❌ 无效地址');
                 continue;
             }
             try {
@@ -254,7 +259,8 @@
             }
         }
         GM_notification({ text: `逐个下载完成，成功 ${imgList.length} 张中的部分`, timeout: 3000 });
-        clearYellowBorder(); // 下载完成后清除金色标记
+        // 清除所有金色标记（已经下载的图片如果还残留金色标记则清理）
+        clearYellowBorder();
     }
 
     // ========== 批量下载入口 ==========
@@ -269,7 +275,7 @@
         batchDownloadSequential(markedImgList);
     }
 
-    // ========== 图片悬停与动态绑定（与前进键共享） ==========
+    // ========== 图片悬停与动态绑定 ==========
     function bindImageEvents(img) {
         if (img.dataset.forwardBound) return;
         img.addEventListener('mouseenter', () => { currentHoverImg = img; });
@@ -314,7 +320,6 @@
             if (finalUrl) downloadSingleImage(img, finalUrl).catch(console.error);
             else {
                 showImageIndicator(img, '❌ 无效地址');
-                setTimeout(removeIndicator, 1500);
             }
         }
     });
@@ -322,7 +327,6 @@
     // 后退键（按钮3）：标记 / 批量下载
     document.body.addEventListener('mousedown', (e) => {
         if (e.button === BACK_BUTTON && isDownloadable()) {
-            // 提前阻止后退动作
             e.preventDefault();
             e.stopPropagation();
         }
@@ -334,11 +338,9 @@
         e.stopPropagation();
 
         const hoveredImg = currentHoverImg;
-        // 如果当前已有标记且当前图片属于标记组 -> 批量下载
         if (markedImgList.length > 0 && markedImgList.includes(hoveredImg)) {
             batchDownload();
         } else {
-            // 否则（无标记或标记的是另一组）重新标记
             markSimilarImages(hoveredImg);
         }
     });
