@@ -40,9 +40,7 @@
 
     // ========== 辅助：设置内阴影边框（box-shadow inset） ==========
     function setShadowBorder(img, color) {
-        console.log(img)
         if (!img) return;
-        console.log("???")
         // img.style.setProperty('box-shadow', `inset 0 0 0 2px ${color}`, 'important');
         // 备选：如果 box-shadow 仍无效，可改用 outline（取消注释下面一行，并注释上面一行）
         img.style.setProperty('outline', `5px solid ${color}`, 'important');
